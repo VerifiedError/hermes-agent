@@ -105,7 +105,7 @@ _TELEGRAM_IMAGE_EXT_TO_MIME = {
 }
 
 
-MAX_COMMANDS_PER_SCOPE = 30
+MAX_COMMANDS_PER_SCOPE = int(__import__("os").environ.get("HERMES_TELEGRAM_MAX_MENU_COMMANDS", "60"))
 
 
 def check_telegram_requirements() -> bool:
