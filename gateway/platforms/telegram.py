@@ -21,6 +21,10 @@ logger = logging.getLogger(__name__)
 try:
     from telegram import Update, Bot, Message, InlineKeyboardButton, InlineKeyboardMarkup
     try:
+        from telegram import CopyTextButton
+    except ImportError:
+        CopyTextButton = None
+    try:
         from telegram import LinkPreviewOptions
     except ImportError:
         LinkPreviewOptions = None
@@ -42,6 +46,7 @@ except ImportError:
     Message = Any
     InlineKeyboardButton = Any
     InlineKeyboardMarkup = Any
+    CopyTextButton = None
     LinkPreviewOptions = None
     Application = Any
     CommandHandler = Any
@@ -104,6 +109,7 @@ _TELEGRAM_IMAGE_EXT_TO_MIME = {
 
 
 MAX_COMMANDS_PER_SCOPE = 30
+COPY_TEXT_BUTTON_LIMIT = 256
 
 
 def check_telegram_requirements() -> bool:
@@ -115,7 +121,7 @@ def check_telegram_requirements() -> bool:
     so the adapter's class-level type aliases get rebound.
     """
     global TELEGRAM_AVAILABLE, Update, Bot, Message, InlineKeyboardButton
-    global InlineKeyboardMarkup, LinkPreviewOptions, Application
+    global InlineKeyboardMarkup, CopyTextButton, LinkPreviewOptions, Application
     global CommandHandler, CallbackQueryHandler, TelegramMessageHandler
     global ContextTypes, filters, ParseMode, ChatType, HTTPXRequest
     if TELEGRAM_AVAILABLE:
@@ -128,6 +134,10 @@ def check_telegram_requirements() -> bool:
     try:
         from telegram import Update as _Update, Bot as _Bot, Message as _Message
         from telegram import InlineKeyboardButton as _IKB, InlineKeyboardMarkup as _IKM
+        try:
+            from telegram import CopyTextButton as _CTB
+        except ImportError:
+            _CTB = None
         try:
             from telegram import LinkPreviewOptions as _LPO
         except ImportError:
@@ -147,6 +157,7 @@ def check_telegram_requirements() -> bool:
     Message = _Message
     InlineKeyboardButton = _IKB
     InlineKeyboardMarkup = _IKM
+    CopyTextButton = _CTB
     LinkPreviewOptions = _LPO
     Application = _App
     CommandHandler = _CH
@@ -386,6 +397,76 @@ class TelegramAdapter(BasePlatformAdapter):
     def message_len_fn(self):
         """Telegram measures message length in UTF-16 code units."""
         return utf16_len
+
+    @staticmethod
+    def _copy_text_button(label: str, text: str) -> Optional[Any]:
+        """Return a Telegram CopyTextButton-backed keyboard button.
+
+        Copy buttons are pure client-side UX: they do not trigger callbacks,
+        do not alter gateway state, and are safe to omit when the installed
+        Telegram SDK is too old. Telegram caps CopyTextButton.text at 256
+        characters, so only expose a button when the copied payload is exact.
+        """
+        if not text or utf16_len(text) > COPY_TEXT_BUTTON_LIMIT:
+            return None
+        if CopyTextButton is None or InlineKeyboardButton is Any:
+            return None
+        return InlineKeyboardButton(label, copy_text=CopyTextButton(text=text))  # type: ignore[misc]
+
+    @staticmethod
+    def _looks_like_copy_text_rejection(error: Exception) -> bool:
+        """Return True for Bot API/server errors rejecting copy-text buttons."""
+        text = str(error).lower()
+        return any(
+            marker in text
+            for marker in (
+                "copy_text",
+                "copy text",
+                "copytext",
+                "button_type_invalid",
+                "inline keyboard button",
+            )
+        )
+
+    @staticmethod
+    def _without_copy_text_buttons(reply_markup: Optional[Any]) -> Optional[Any]:
+        """Return reply markup with CopyTextButton rows removed, or None.
+
+        Copy-text buttons are a reversible UX layer. If a Bot API server rejects
+        them, preserve any callback buttons and retry without copy_text.
+        """
+        rows = getattr(reply_markup, "inline_keyboard", None)
+        if not rows:
+            return None
+        filtered_rows = []
+        changed = False
+        for row in rows:
+            filtered_row = []
+            for button in row:
+                if getattr(button, "copy_text", None) is not None:
+                    changed = True
+                    continue
+                filtered_row.append(button)
+            if filtered_row:
+                filtered_rows.append(filtered_row)
+        if not changed:
+            return reply_markup
+        if not filtered_rows:
+            return None
+        return InlineKeyboardMarkup(filtered_rows)  # type: ignore[misc]
+
+    @staticmethod
+    def _single_copyable_fenced_block(content: str) -> Optional[str]:
+        """Extract a single short fenced code block for mobile copy buttons."""
+        matches = list(re.finditer(r"```[^\n`]*\n(.*?)```", content, re.DOTALL))
+        if len(matches) != 1:
+            return None
+        code = matches[0].group(1)
+        if code.endswith("\n"):
+            code = code[:-1]
+        if not code or utf16_len(code) > COPY_TEXT_BUTTON_LIMIT:
+            return None
+        return code
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform.TELEGRAM)
@@ -1744,20 +1825,30 @@ class TelegramAdapter(BasePlatformAdapter):
                     thread_kwargs["message_thread_id"] = None
                 effective_thread_id = thread_kwargs.get("message_thread_id")
 
+                reply_markup = None
+                if i == 0 and len(chunks) == 1:
+                    copyable_code = self._single_copyable_fenced_block(content)
+                    copy_button = self._copy_text_button("📋 Copy code", copyable_code or "")
+                    if copy_button is not None:
+                        reply_markup = InlineKeyboardMarkup([[copy_button]])  # type: ignore[misc]
+
                 msg = None
                 for _send_attempt in range(3):
                     try:
                         # Try Markdown first, fall back to plain text if it fails
                         try:
-                            msg = await self._bot.send_message(
-                                chat_id=int(chat_id),
-                                text=chunk,
-                                parse_mode=ParseMode.MARKDOWN_V2,
-                                reply_to_message_id=reply_to_id,
+                            send_kwargs: Dict[str, Any] = {
+                                "chat_id": int(chat_id),
+                                "text": chunk,
+                                "parse_mode": ParseMode.MARKDOWN_V2,
+                                "reply_to_message_id": reply_to_id,
                                 **thread_kwargs,
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
-                            )
+                            }
+                            if reply_markup is not None:
+                                send_kwargs["reply_markup"] = reply_markup
+                            msg = await self._bot.send_message(**send_kwargs)
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
                             if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
@@ -1769,6 +1860,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     parse_mode=None,
                                     reply_to_message_id=reply_to_id,
                                     **thread_kwargs,
+                                    **({"reply_markup": reply_markup} if reply_markup is not None else {}),
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
                                 )
@@ -1807,6 +1899,15 @@ class TelegramAdapter(BasePlatformAdapter):
                                 thread_kwargs = {"message_thread_id": None}
                                 continue
                             err_lower = str(send_err).lower()
+                            if reply_markup is not None and self._looks_like_copy_text_rejection(send_err):
+                                stripped_reply_markup = self._without_copy_text_buttons(reply_markup)
+                                if stripped_reply_markup is not reply_markup:
+                                    logger.warning(
+                                        "[%s] Telegram rejected copy-text button, retrying without it: %s",
+                                        self.name, send_err,
+                                    )
+                                    reply_markup = stripped_reply_markup
+                                    continue
                             if "message to be replied not found" in err_lower and reply_to_id is not None:
                                 # Original message was deleted before we
                                 # could reply. For private-topic fallback
@@ -1850,6 +1951,15 @@ class TelegramAdapter(BasePlatformAdapter):
                         else:
                             raise
                     except Exception as send_err:
+                        if reply_markup is not None and self._looks_like_copy_text_rejection(send_err):
+                            stripped_reply_markup = self._without_copy_text_buttons(reply_markup)
+                            if stripped_reply_markup is not reply_markup:
+                                logger.warning(
+                                    "[%s] Telegram rejected copy-text button, retrying without it: %s",
+                                    self.name, send_err,
+                                )
+                                reply_markup = stripped_reply_markup
+                                continue
                         retry_after = getattr(send_err, "retry_after", None)
                         if retry_after is not None or "retry after" in str(send_err).lower():
                             if _send_attempt < 2:
@@ -2282,8 +2392,34 @@ class TelegramAdapter(BasePlatformAdapter):
             "text": text,
         }
         thread_id = self._metadata_thread_id(metadata)
-        if thread_id is not None:
-            kwargs["message_thread_id"] = thread_id
+        thread_kwargs = self._thread_kwargs_for_send(
+            chat_id,
+            thread_id,
+            metadata,
+            reply_to_message_id=None,
+            reply_to_mode=None,
+        )
+        if metadata and metadata.get("telegram_dm_topic_reply_fallback"):
+            direct_topic_id = self._metadata_direct_messages_topic_id(metadata)
+            if direct_topic_id is not None:
+                # sendMessageDraft has no reply_to_message_id parameter.  Live
+                # DM-topic metadata can still carry the original reply anchor,
+                # so force the native direct-topic route instead of allowing
+                # _thread_kwargs_for_send() to rehydrate message_thread_id.
+                thread_kwargs = {
+                    "message_thread_id": None,
+                    "direct_messages_topic_id": int(direct_topic_id),
+                }
+        direct_topic_id = thread_kwargs.pop("direct_messages_topic_id", None)
+        kwargs.update(
+            {
+                key: value
+                for key, value in thread_kwargs.items()
+                if value is not None
+            }
+        )
+        if direct_topic_id is not None:
+            kwargs.setdefault("api_kwargs", {})["direct_messages_topic_id"] = direct_topic_id
 
         try:
             ok = await self._bot.send_message_draft(**kwargs)
@@ -2315,24 +2451,40 @@ class TelegramAdapter(BasePlatformAdapter):
         if not self._bot:
             raise RuntimeError("Not connected")
 
-        message_thread_id = kwargs.get("message_thread_id")
-        try:
-            return await self._bot.send_message(**kwargs)
-        except Exception as send_err:
-            if (
-                message_thread_id is not None
-                and self._is_bad_request_error(send_err)
-                and self._is_thread_not_found_error(send_err)
-            ):
-                logger.warning(
-                    "[%s] Thread %s not found for control message, retrying without message_thread_id",
-                    self.name,
-                    message_thread_id,
-                )
-                retry_kwargs = dict(kwargs)
-                retry_kwargs.pop("message_thread_id", None)
-                return await self._bot.send_message(**retry_kwargs)
-            raise
+        current_kwargs = dict(kwargs)
+        while True:
+            message_thread_id = current_kwargs.get("message_thread_id")
+            try:
+                return await self._bot.send_message(**current_kwargs)
+            except Exception as send_err:
+                if current_kwargs.get("reply_markup") is not None and self._looks_like_copy_text_rejection(send_err):
+                    retry_markup = self._without_copy_text_buttons(current_kwargs.get("reply_markup"))
+                    if retry_markup is not current_kwargs.get("reply_markup"):
+                        current_kwargs = dict(current_kwargs)
+                        if retry_markup is None:
+                            current_kwargs.pop("reply_markup", None)
+                        else:
+                            current_kwargs["reply_markup"] = retry_markup
+                        logger.warning(
+                            "[%s] Telegram rejected copy-text button on control message, retrying without it: %s",
+                            self.name,
+                            send_err,
+                        )
+                        continue
+                if (
+                    message_thread_id is not None
+                    and self._is_bad_request_error(send_err)
+                    and self._is_thread_not_found_error(send_err)
+                ):
+                    logger.warning(
+                        "[%s] Thread %s not found for control message, retrying without message_thread_id",
+                        self.name,
+                        message_thread_id,
+                    )
+                    current_kwargs = dict(current_kwargs)
+                    current_kwargs.pop("message_thread_id", None)
+                    continue
+                raise
 
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "",
@@ -2409,7 +2561,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 self._approval_counter = itertools.count(1)
             approval_id = next(self._approval_counter)
 
-            keyboard = InlineKeyboardMarkup([
+            approval_buttons = [
                 [
                     InlineKeyboardButton("✅ Allow Once", callback_data=f"ea:once:{approval_id}"),
                     InlineKeyboardButton("✅ Session", callback_data=f"ea:session:{approval_id}"),
@@ -2418,7 +2570,11 @@ class TelegramAdapter(BasePlatformAdapter):
                     InlineKeyboardButton("✅ Always", callback_data=f"ea:always:{approval_id}"),
                     InlineKeyboardButton("❌ Deny", callback_data=f"ea:deny:{approval_id}"),
                 ],
-            ])
+            ]
+            copy_button = self._copy_text_button("📋 Copy command", command)
+            if copy_button is not None:
+                approval_buttons.insert(0, [copy_button])
+            keyboard = InlineKeyboardMarkup(approval_buttons)
 
             kwargs: Dict[str, Any] = {
                 "chat_id": int(chat_id),

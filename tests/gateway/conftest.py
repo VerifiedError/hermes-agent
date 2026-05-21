@@ -59,6 +59,10 @@ def _ensure_telegram_mock() -> None:
     mod.constants.ChatType.GROUP = "group"
     mod.constants.ChatType.SUPERGROUP = "supergroup"
     mod.constants.ChatType.CHANNEL = "channel"
+    # ``sys.modules["telegram.constants"]`` points at this same mock module, so
+    # adapter imports like ``from telegram.constants import ChatType`` need the
+    # chat-type constants available at module top level too.
+    mod.ChatType = mod.constants.ChatType
 
     # Real exception classes so ``except (NetworkError, ...)`` clauses
     # in production code don't blow up with TypeError.
