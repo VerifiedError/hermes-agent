@@ -8541,6 +8541,46 @@ class GatewayRunner:
             # Off by default (display.runtime_footer.enabled=false).  When
             # streaming already delivered the body, we can't mutate the sent
             # text, so we fire a separate trailing send below.
+            # Generate a stable per-reply response id when the optional local
+            # response-log helper is installed.  The helper lives outside the
+            # repo under HERMES_HOME/scripts, so this remains best-effort and
+            # portable for installations that do not use it.
+            _response_id = ""
+            _session_id_for_footer = (
+                agent_result.get("session_id")
+                or getattr(session_entry, "session_id", "")
+                or ""
+            )
+            try:
+                import importlib.util as _ilu
+
+                _script_dir = _hermes_home / "scripts"
+                _script_path = _script_dir / "response-log.py"
+                if _script_path.exists():
+                    _spec = _ilu.spec_from_file_location("response_log", _script_path)
+                    if _spec and _spec.loader:
+                        _rl = _ilu.module_from_spec(_spec)
+                        _spec.loader.exec_module(_rl)
+                        _response_id = _rl.new_response_id()
+                        # Best-effort user_message reconstruction
+                        _user_msg = ""
+                        try:
+                            _user_msg = getattr(event, "content", "") or getattr(event, "text", "") or ""
+                        except Exception:
+                            pass
+                        _rl.log_response(
+                            response_id=_response_id,
+                            session_id=_session_id_for_footer or "unknown",
+                            agent_response=response or "",
+                            user_message=_user_msg,
+                            platform=str(getattr(source.platform, "value", source.platform) or ""),
+                            chat_id=str(getattr(source, "chat_id", "") or ""),
+                            model=str(agent_result.get("model") or ""),
+                            metadata={"thread_id": getattr(source, "thread_id", None)},
+                        )
+            except Exception as _rl_err:
+                logger.debug("response-log persist failed: %s", _rl_err)
+                _response_id = ""
             _footer_line = ""
             try:
                 from gateway.runtime_footer import build_footer_line as _bfl
@@ -8551,6 +8591,8 @@ class GatewayRunner:
                     context_tokens=agent_result.get("last_prompt_tokens", 0) or 0,
                     context_length=agent_result.get("context_length") or None,
                     cwd=os.environ.get("TERMINAL_CWD", ""),
+                    session_id=_session_id_for_footer or None,
+                    response_id=_response_id or None,
                 )
             except Exception as _footer_err:
                 logger.debug("runtime_footer build failed: %s", _footer_err)
@@ -8868,12 +8910,12 @@ class GatewayRunner:
             # Restore session context variables to their pre-handler state
             self._clear_session_env(_session_env_tokens)
 
-    def _format_session_info(self) -> str:
+    def _format_session_info(self, session_id: Optional[str] = None) -> str:
         """Resolve current model config and return a formatted info block.
 
-        Surfaces model, provider, context length, and endpoint so gateway
-        users can immediately see if context detection went wrong (e.g.
-        local models falling to the 128K default).
+        Surfaces model, provider, context length, endpoint, and (if provided)
+        session_id, so /new shows the id that subsequent response footers
+        will reference.
         """
         from agent.model_metadata import get_model_context_length, DEFAULT_FALLBACK_CONTEXT
 
@@ -8967,19 +9009,31 @@ class GatewayRunner:
         else:
             ctx_source = "detected"
 
-        # Format context length for display
-        if context_length >= 1_000_000:
-            ctx_display = f"{context_length / 1_000_000:.1f}M"
-        elif context_length >= 1_000:
-            ctx_display = f"{context_length // 1_000}K"
-        else:
-            ctx_display = str(context_length)
+        # Standardize on the same "{n:,}" format /model uses — was a source of
+        # cross-command inconsistency where /new showed "272K" and /model
+        # showed "272,000" for the same number.
+        ctx_display = f"{context_length:,}"
+
+        # Try to surface max_output too, matching /model's richer info block.
+        # /model uses agent.models_dev.get_model_info(); follow the same path.
+        max_output: Optional[int] = None
+        try:
+            from agent.models_dev import get_model_info
+            mi = get_model_info(provider or "openai-codex", model)
+            if mi and mi.max_output:
+                max_output = mi.max_output
+        except Exception:
+            max_output = None
 
         lines = [
             f"◆ Model: `{model}`",
             f"◆ Provider: {provider or 'openrouter'}",
             f"◆ Context: {ctx_display} tokens ({ctx_source})",
         ]
+        if max_output:
+            lines.append(f"◆ Max output: {max_output:,} tokens")
+        if session_id:
+            lines.append(f"◆ Session: `{session_id}`")
 
         # Show endpoint for local/custom setups
         if base_url and ("localhost" in base_url or "127.0.0.1" in base_url or "0.0.0.0" in base_url):
@@ -9068,9 +9122,12 @@ class GatewayRunner:
             "session_key": session_key,
         })
 
-        # Resolve session config info to surface to the user
+        # Resolve session config info to surface to the user. Include the
+        # new session id so it can be matched to response ids in the optional
+        # local response log.
         try:
-            session_info = self._format_session_info()
+            _sid = new_entry.session_id if new_entry else None
+            session_info = self._format_session_info(session_id=_sid)
         except Exception:
             session_info = ""
 

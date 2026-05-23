@@ -30,6 +30,9 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 _DEFAULT_FIELDS: tuple[str, ...] = ("model", "context_pct", "cwd")
+_VALID_FIELDS: tuple[str, ...] = (
+    "model", "context_pct", "cwd", "session_id", "response_id",
+)
 _SEP = " · "
 
 
@@ -95,6 +98,8 @@ def format_runtime_footer(
     context_tokens: int,
     context_length: Optional[int],
     cwd: Optional[str] = None,
+    session_id: Optional[str] = None,
+    response_id: Optional[str] = None,
     fields: Iterable[str] = _DEFAULT_FIELDS,
 ) -> str:
     """Render the footer line, or return "" if no fields have data.
@@ -116,6 +121,13 @@ def format_runtime_footer(
             rel = _home_relative_cwd(cwd or os.environ.get("TERMINAL_CWD", ""))
             if rel:
                 parts.append(rel)
+        elif field == "session_id":
+            if session_id:
+                # Truncate to 12 chars for display; full id available in response-log.
+                parts.append(f"s={session_id[:12]}")
+        elif field == "response_id":
+            if response_id:
+                parts.append(response_id)
         # Unknown field names are silently ignored.
 
     if not parts:
@@ -131,6 +143,8 @@ def build_footer_line(
     context_tokens: int,
     context_length: Optional[int],
     cwd: Optional[str] = None,
+    session_id: Optional[str] = None,
+    response_id: Optional[str] = None,
 ) -> str:
     """Top-level entry point used by gateway/run.py.
 
@@ -146,5 +160,7 @@ def build_footer_line(
         context_tokens=context_tokens,
         context_length=context_length,
         cwd=cwd,
+        session_id=session_id,
+        response_id=response_id,
         fields=cfg.get("fields") or _DEFAULT_FIELDS,
     )

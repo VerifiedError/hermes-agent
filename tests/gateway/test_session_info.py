@@ -49,7 +49,7 @@ class TestFormatSessionInfo:
                                   {"provider": "custom", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "32K" in info
+        assert "32,768" in info
         assert "config" in info
 
     def test_default_fallback_hint(self, runner, tmp_path):
@@ -58,7 +58,7 @@ class TestFormatSessionInfo:
                                   {"provider": "", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "256K" in info
+        assert "256,000" in info
         assert "model.context_length" in info
 
     def test_local_endpoint_shown(self, runner, tmp_path):
@@ -70,7 +70,7 @@ class TestFormatSessionInfo:
         with p1, p2, p3:
             info = runner._format_session_info()
         assert "localhost:11434" in info
-        assert "8K" in info
+        assert "8,192" in info
 
     def test_cloud_endpoint_hidden(self, runner, tmp_path):
         p1, p2, p3 = _patch_info(tmp_path, "model:\n  default: test-model\n  provider: openrouter\n",
@@ -86,7 +86,7 @@ class TestFormatSessionInfo:
                                   {"provider": "", "base_url": "", "api_key": ""})
         with p1, p2, p3:
             info = runner._format_session_info()
-        assert "1.0M" in info
+        assert "1,000,000" in info
 
     def test_missing_config(self, runner, tmp_path):
         """No config.yaml should not crash."""
@@ -106,5 +106,5 @@ class TestFormatSessionInfo:
              patch("gateway.run._resolve_gateway_model", return_value="test-model"), \
              patch("gateway.run._resolve_runtime_agent_kwargs", side_effect=RuntimeError("no creds")):
             info = runner._format_session_info()
-        assert "4K" in info
+        assert "4,096" in info
         assert "config" in info
